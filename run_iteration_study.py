@@ -1,14 +1,32 @@
 """
 run_iteration_study.py
-Analyze power iteration convergence, dominance ratio estimation,
-absolute vs. relative error behavior, and stopping criteria across
-independently rasterized mesh sizes.
+======================
+Iterative solver verification and stopping-criterion study for the 2D Texas A&M
+"Block T" neutron diffusion eigenvalue solver.
 
-Deliverables generated:
-    - output/figures/fig4_iteration_convergence.png
-    - output/results/stopping_criteria.csv
+In power iteration, any initial flux guess expands into the reactor's spatial
+eigenmodes, and each generation damps higher harmonics relative to the
+fundamental mode by the dominance ratio $\rho = k_2 / k_1 < 1$. Asymptotically,
+iteration error decays geometrically as $O(\rho^m)$, which causes single-step
+changes ($|\Delta k^{(m)}|$ and $\|\Delta\phi^{(m)}\|_\infty$) to underestimate
+the true error relative to the converged solution by the amplification factor
+$\frac{1}{1 - \rho}$.
 
-Usage:
+This script runs tight-tolerance power iterations across independently
+rasterized mesh resolutions ($64\times 64$, $128\times 128$, $256\times 256$)
+to verify:
+1. Geometric convergence of absolute and relative eigenvalue steps vs. true error.
+2. Mesh-independence of the asymptotic convergence rate and dominance ratio $\rho$.
+3. Premature termination risks of $k$-only stopping criteria compared against a
+   combined $(\text{tol}_k, \text{tol}_\phi)$ criterion.
+
+Deliverables Generated
+----------------------
+- `output/figures/fig4_iteration_convergence.png` : 3-panel error & dominance ratio plot
+- `output/results/stopping_criteria.csv`          : Quantitative stopping-criteria table
+
+Usage
+-----
     python run_iteration_study.py
     python run_iteration_study.py --resolutions 64 128 256 --reflector water
     python run_iteration_study.py --reflector graphite --show
@@ -32,21 +50,42 @@ from geometry import (
 from solver import solve_from_material_ids
 
 RESULTS_DIR = FIGURES_DIR.parent / "results"
+
+# Default dyadic mesh sequence used to verify mesh-independence of dominance ratio rho
 DEFAULT_ITER_RESOLUTIONS = [64, 128, 256]
+
+# Reference domain side length [cm] yielding a supercritical core (k_eff ~ 1.31)
 DEFAULT_SIDE_LENGTH = 60.0  # [cm]
 
 
 def estimate_asymptotic_rho(history: dict) -> float:
     """
-    Extract a stable dominance ratio estimate from the asymptotic regime
-    before floating-point roundoff contaminates ||dphi||_2.
+    Extract a clean asymptotic dominance ratio $\rho = k_2 / k_1$ from iteration history.
+
+    During early iterations, fast-decaying higher harmonics ($k_3, k_4, \dots$)
+    depress the apparent ratio $\|\Delta\phi^{(m)}\|_2 / \|\Delta\phi^{(m-1)}\|_2$.
+    Near machine precision ($\|\Delta\phi\|_2 \lesssim 10^{-11}$), floating-point
+    roundoff introduces noise. Filtering to $\|\Delta\phi\|_2 \in (10^{-10}, 10^{-2})$
+    isolates the pure two-mode asymptotic regime and takes the median of the final
+    five valid iterates.
+
+    Args:
+        history: Diagnostic dictionary returned by `solve_from_material_ids`
+            containing per-iteration `rho` and `diff_phi_l2` arrays.
+
+    Returns:
+        float: Estimated asymptotic dominance ratio $\rho \in (0, 1)$, or `NaN`
+            if no finite estimates were recorded.
     """
     rho = history["rho"]
     dphi = history["diff_phi_l2"]
+
+    # Window into the asymptotic regime after initial transients and before roundoff
     mask = np.isfinite(rho) & (dphi > 1e-10) & (dphi < 1e-2)
     valid = rho[mask]
     if valid.size >= 5:
         return float(np.median(valid[-5:]))
+
     finite = rho[np.isfinite(rho)]
     return float(finite[-1]) if finite.size > 0 else float("nan")
 
@@ -55,8 +94,23 @@ def evaluate_stopping_criteria(
     history: dict, k_ref: float, rho_est: float
 ) -> list[dict]:
     """
-    Compare several stopping criteria against the tightly converged reference k_ref
-    and the asymptotic true flux error estimate ||dphi||_inf / (1 - rho).
+    Benchmark candidate stopping criteria against a tightly converged reference solution.
+
+    Evaluates $k$-only, $\phi$-only, and combined $(|\Delta k|, \|\Delta\phi\|_\infty)$
+    thresholds on the same iteration trajectory. Because geometric error decay
+    satisfies $\|\phi^{(m)} - \phi^*\|_\infty \approx \frac{\|\Delta\phi^{(m)}\|_\infty}{1 - \rho}$,
+    when $\rho \approx 0.95$ the true flux error is ~20x larger than the single-step
+    flux change, causing loose $k$-only criteria to stop while the spatial flux
+    tilt between the "A", "T", and "M" islands is still unconverged.
+
+    Args:
+        history: Per-iteration convergence history from a tight-tolerance solve.
+        k_ref: Tightly converged reference multiplication factor $k^*$.
+        rho_est: Asymptotic dominance ratio $\rho$ used to compute error amplification.
+
+    Returns:
+        list[dict]: List of row dictionaries summarizing stop iteration, step residuals,
+            true eigenvalue error $|k - k^*|$, and estimated true flux error for each criterion.
     """
     criteria = [
         ("k-only loose (|dk| < 1e-5)", 1e-5, np.inf),
@@ -71,6 +125,7 @@ def evaluate_stopping_criteria(
     dphi = history["diff_phi_inf"]
     k_arr = history["k"]
 
+    # Asymptotic geometric series amplification factor 1 / (1 - rho)
     amp = (
         1.0 / (1.0 - rho_est)
         if (np.isfinite(rho_est) and rho_est < 1.0)
@@ -79,6 +134,7 @@ def evaluate_stopping_criteria(
     rows = []
 
     for label, tk, tphi in criteria:
+        # Find the first iteration step where both eigenvalue and flux tolerances hold
         hits = np.where((dk < tk) & (dphi < tphi))[0]
         if hits.size == 0:
             idx = len(k_arr) - 1
@@ -109,15 +165,27 @@ def plot_iteration_diagnostics(
     show: bool = False,
 ) -> None:
     """
-    Three-panel iteration diagnostics figure:
-        (a) Absolute vs. relative k-error and true |k^(m) - k*| vs. iteration
-        (b) Flux change ||phi^(m) - phi^(m-1)||_inf and true-error amplification
-        (c) Estimated dominance ratio rho^(m) vs. iteration across mesh resolutions
+    Generate the three-panel power iteration verification figure.
+
+    Panels:
+        (a) Absolute step $|\Delta k^{(m)}|$, relative step $|\Delta k^{(m)}|/k^{(m)}$,
+            and true eigenvalue error $|k^{(m)} - k^*|$ on the finest mesh.
+        (b) Infinity-norm flux change $\|\Delta\phi^{(m)}\|_\infty$ across all mesh
+            resolutions alongside the amplified true-error estimate $\frac{\|\Delta\phi\|_\infty}{1-\rho}$.
+        (c) Dominance ratio estimate $\rho^{(m)} = \|\Delta\phi^{(m)}\|_2 / \|\Delta\phi^{(m-1)}\|_2$
+            versus iteration step across mesh resolutions.
+
+    Args:
+        runs: List of result dictionaries ordered from coarsest to finest mesh.
+        side_length: Physical square domain side length $a$ [cm].
+        reflector_type: Reflector material name (`"water"` or `"graphite"`).
+        save_path: Output file path for saving the PNG figure.
+        show: If True, open an interactive Matplotlib window.
     """
     colors = ["#500000", "#1f77b4", "#2ca02c", "#d62728"]
     fig, axes = plt.subplots(1, 3, figsize=(15.5, 4.7), constrained_layout=True)
 
-    # Panel (a): Absolute vs Relative k-error on finest mesh
+    # Panel (a): Absolute vs. relative k-step and true error relative to converged k*
     ax_k = axes[0]
     finest = runs[-1]
     h_fin = finest["history"]
@@ -163,7 +231,7 @@ def plot_iteration_diagnostics(
     ax_k.grid(True, which="both", linestyle="--", alpha=0.45)
     ax_k.legend(fontsize=8.5)
 
-    # Panel (b): Flux convergence across resolutions
+    # Panel (b): Flux residual decay across mesh refinements + 1/(1 - rho) error bound
     ax_p = axes[1]
     for idx, run in enumerate(runs):
         hist = run["history"]
@@ -201,11 +269,12 @@ def plot_iteration_diagnostics(
     ax_p.grid(True, which="both", linestyle="--", alpha=0.45)
     ax_p.legend(fontsize=8.5)
 
-    # Panel (c): Dominance ratio rho^(m) across resolutions
+    # Panel (c): Dominance ratio plateau across resolutions (confirming physical invariance)
     ax_r = axes[2]
     for idx, run in enumerate(runs):
         hist = run["history"]
         m = np.arange(1, len(hist["rho"]) + 1)
+        # Mask out sub-1e-11 iterates where floating-point roundoff distorts the ratio
         clean = np.isfinite(hist["rho"]) & (hist["diff_phi_l2"] > 1e-11)
         c = colors[idx % len(colors)]
         ax_r.plot(
@@ -241,6 +310,7 @@ def plot_iteration_diagnostics(
 
 
 def save_stopping_table(rows: list[dict], csv_path: Path) -> None:
+    """Write the stopping-criteria benchmark table to a CSV file for the report."""
     csv_path.parent.mkdir(parents=True, exist_ok=True)
     with csv_path.open("w", newline="", encoding="utf-8") as f:
         writer = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
@@ -250,6 +320,7 @@ def save_stopping_table(rows: list[dict], csv_path: Path) -> None:
 
 
 def main() -> None:
+    """CLI entry point to run power iteration convergence and stopping-criteria diagnostics."""
     parser = argparse.ArgumentParser(
         description="Analyze power iteration behavior and dominance ratio."
     )
@@ -314,6 +385,8 @@ def main() -> None:
     )
     print("-" * 74)
 
+    # Solve each resolution down to near machine precision (tol_k=1e-13, tol_phi=1e-12)
+    # to establish a ground-truth trajectory for evaluating looser stopping tolerances
     for N in sorted(set(args.resolutions)):
         mat_map, _ = generate_logo_material_map(
             resolution=N,
@@ -347,6 +420,7 @@ def main() -> None:
 
     print("-" * 74)
 
+    # Benchmark stopping criteria on the finest mesh trajectory
     finest = runs[-1]
     stop_rows = evaluate_stopping_criteria(
         finest["history"], k_ref=finest["k_eff"], rho_est=finest["rho_asymp"]

@@ -1,14 +1,29 @@
 """
 run_logo_study.py
-Mesh refinement study on the Texas A&M logo reactor core, generating an
-independent N x N material map from TAMU_LOGO.png at each grid resolution.
+=================
+Mesh refinement and spatial convergence study for the 2D Texas A&M "Block T"
+neutron diffusion reactor model.
 
-Deliverables generated:
-    - output/figures/fig2_flux_heatmaps.png : Geometry + normalized flux maps per resolution
-    - output/figures/fig3_k_convergence.png : k_eff & Fuel Area % vs. resolution, and error vs. h
-    - output/results/logo_refinement.csv    : Summary table for the report
+For each grid resolution $N \in \{64, 128, 256, 512\}$, this script generates an
+*independent* $(N \times N)$ material map directly from `TAMU_LOGO.png` via
+area-averaged downsampling, solves the steady-state one-group diffusion eigenvalue
+problem using cell-centered finite volumes and sparse-LU power iteration, and
+tracks $k_{\text{eff}}(N)$, discretized fuel area fraction, dominance ratio $\rho$,
+and wall-clock runtime.
 
-Usage:
+Because re-rasterizing a bitmap onto finer Cartesian grids causes boundary pixels
+to cross the 50% fuel-area threshold, each resolution solves a slightly
+perturbed physical core. Plotting discretized Fuel Area % alongside $k_{\text{eff}}(N)$
+separates true spatial discretization error from fuel-mass quantization shifts.
+
+Deliverables Generated
+----------------------
+- `output/figures/fig2_flux_heatmaps.png` : Geometry & normalized flux maps per resolution
+- `output/figures/fig3_k_convergence.png` : $k_{\text{eff}}$ & Fuel Area % vs. $N$, and $|\Delta k|$ vs. $h$
+- `output/results/logo_refinement.csv`    : Summary table for the report
+
+Usage
+-----
     python run_logo_study.py
     python run_logo_study.py --reflector graphite --side-length 60.0 --resolutions 64 128 256 512
     python run_logo_study.py --bc neumann --show
@@ -35,15 +50,36 @@ from geometry import (
 from solver import solve_from_material_ids
 
 RESULTS_DIR = FIGURES_DIR.parent / "results"
+
+# Default dyadic refinement sequence (powers of 2 avoid grid-phase offsets)
 DEFAULT_RESOLUTIONS = [64, 128, 256, 512]
+
+# Reference square domain side length [cm] yielding a supercritical core (k_eff ~ 1.31)
 DEFAULT_STUDY_SIDE_LENGTH = 60.0  # [cm]
 
 
 def estimate_richardson(resolutions: list[int], k_vals: list[float]) -> dict:
     """
-    Search for the finest dyadic triplet (N, 2N, 4N) in the refinement study
-    to compute observed convergence order p and Richardson-extrapolated k_eff.
-    Returns available=False if k(N) is non-monotonic due to image re-rasterization.
+    Attempt Richardson extrapolation on the finest dyadic triplet $(N, 2N, 4N)$.
+
+    For a smooth asymptotic expansion $k(h) = k^* + C h^p + O(h^{p+1})$ on a
+    fixed physical geometry, three grids with spacing ratio 2 yield observed order
+        $p_{\text{obs}} = \log_2\left(\frac{k(2N) - k(N)}{k(4N) - k(2N)}\right)$
+    and extrapolated limit
+        $k_{\text{Rich}} = k(4N) + \frac{k(4N) - k(2N)}{2^{p_{\text{obs}}} - 1}$.
+
+    When independent image re-rasterization causes small non-monotonic fluctuations
+    in fuel area across grids, `signed_ratio <= 1.0` triggers and the function
+    gracefully returns `{"available": False}` so downstream plots fall back to
+    comparing against the finest mesh $k_{N_{\max}}$.
+
+    Args:
+        resolutions: Sorted list of integer grid dimensions $N$.
+        k_vals: Corresponding converged multiplication factors $k_{\text{eff}}(N)$.
+
+    Returns:
+        dict: Contains `"available": True`, `"triplet"`, `"p_obs"`, and `"k_rich"`
+            when monotonic asymptotic convergence holds; otherwise `{"available": False}`.
     """
     k_by_n = dict(zip(resolutions, k_vals))
     triplets = []
@@ -54,6 +90,7 @@ def estimate_richardson(resolutions: list[int], k_vals: list[float]) -> dict:
     if not triplets:
         return {"available": False}
 
+    # Select the finest available dyadic triplet (N, 2N, 4N)
     n1, n2, n4 = triplets[-1]
     k1, k2, k4 = k_by_n[n1], k_by_n[n2], k_by_n[n4]
     diff12 = k2 - k1
@@ -62,6 +99,7 @@ def estimate_richardson(resolutions: list[int], k_vals: list[float]) -> dict:
     if diff12 == 0.0 or diff24 == 0.0:
         return {"available": False}
 
+    # Require monotonic approach (signed_ratio > 1) for a valid positive convergence order
     signed_ratio = diff12 / diff24
     if signed_ratio <= 1.0:
         return {"available": False}
@@ -88,8 +126,20 @@ def plot_flux_heatmaps(
     show: bool = False,
 ) -> None:
     """
-    Plot physical logo geometry (top row) alongside normalized scalar flux
-    heat maps with fuel boundary overlays (bottom row) for every resolution.
+    Plot discretized core geometry (top row) and normalized scalar flux (bottom row).
+
+    Overlays the 50% fuel-interface contour in white onto each $\phi/\phi_{\max}$
+    heatmap to verify that peak flux concentrates in the wide central stem of
+    the "T" while thinner strokes in the "A" and "M" experience higher transverse
+    leakage, and that the global flux profile is visually invariant across meshes.
+
+    Args:
+        records: List of per-resolution result dictionaries from `main()`.
+        side_length: Physical square domain side length $a$ [cm].
+        reflector_type: Reflector material key (`"water"` or `"graphite"`).
+        bc: Outer domain boundary condition (`"dirichlet"` or `"neumann"`).
+        save_path: Destination path for the output PNG figure.
+        show: If True, open an interactive Matplotlib window.
     """
     n_cols = len(records)
     geom_cmap = ListedColormap(["#DCE6F2", "#500000"])
@@ -109,11 +159,11 @@ def plot_flux_heatmaps(
         fuel_pct = rec["fuel_fraction"] * 100.0
         h = side_length / N
 
-        # Cell-center coordinates aligned with origin="upper" and extent=[0, a, 0, a]
+        # Cell-center coordinates aligned with origin="upper" (row 0 at y = side_length)
         x_centers = (np.arange(N) + 0.5) * h
         y_centers = side_length - (np.arange(N) + 0.5) * h
 
-        # Row 0: Material geometry map
+        # Row 0: Discrete material ID map (0 = reflector, 1 = TAMU maroon fuel)
         ax_g = axes[0, col]
         ax_g.imshow(
             mat_map,
@@ -132,7 +182,7 @@ def plot_flux_heatmaps(
         if col == 0:
             ax_g.set_ylabel("y [cm]")
 
-        # Row 1: Normalized scalar flux heat map with logo outline
+        # Row 1: Peak-normalized scalar flux heatmap with fuel-boundary contour
         ax_f = axes[1, col]
         last_im = ax_f.imshow(
             phi,
@@ -195,9 +245,23 @@ def plot_k_convergence(
     show: bool = False,
 ) -> None:
     """
-    Two-panel mesh convergence plot:
-        Left : k_eff(N) and discretized Fuel Area % vs. mesh resolution N
-        Right: |k(h) - k_ref| vs. grid spacing h on log-log axes
+    Generate the two-panel eigenvalue convergence diagnostic figure.
+
+    Panels:
+        Left  : Dual-axis plot of $k_{\text{eff}}(N)$ (left y-axis) and discretized
+                Fuel Area % (right y-axis) versus grid resolution $N$, demonstrating
+                that small eigenvalue fluctuations correlate with boundary pixel
+                quantization rather than numerical instability.
+        Right : Log-log plot of estimated error $|k(h) - k_{\text{ref}}|$ versus
+                cell width $h = a/N$ alongside $O(h^2)$ and $O(h^1)$ reference slopes.
+
+    Args:
+        records: List of per-resolution result dictionaries ordered by increasing $N$.
+        rich: Output dictionary from `estimate_richardson`.
+        side_length: Physical square domain side length $a$ [cm].
+        reflector_type: Reflector material key (`"water"` or `"graphite"`).
+        save_path: Destination path for the output PNG figure.
+        show: If True, open an interactive Matplotlib window.
     """
     Ns = np.array([r["N"] for r in records], dtype=float)
     hs = side_length / Ns
@@ -206,7 +270,7 @@ def plot_k_convergence(
 
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(12.4, 4.8), constrained_layout=True)
 
-    # Panel 1: k_eff (left axis) + Fuel Area % (right axis) vs N
+    # Panel 1: Computed k_eff (left axis) overlaid with discretized Fuel Area % (right axis)
     maroon = "#500000"
     fuel_blue = "#1f77b4"
 
@@ -238,6 +302,7 @@ def plot_k_convergence(
         label="Discretized Fuel Area [%]",
     )
 
+    # Add symmetric vertical padding so data markers clear plot borders and legend
     k_span = max(float(np.ptp(ks)), 1e-5)
     ax1.set_ylim(ks.min() - 0.22 * k_span, ks.max() + 0.32 * k_span)
     f_span = max(float(np.ptp(fuel_pcts)), 1e-3)
@@ -259,7 +324,7 @@ def plot_k_convergence(
     handles_2, labels_2 = ax1_fuel.get_legend_handles_labels()
     ax1.legend(handles_1 + handles_2, labels_1 + labels_2, loc="upper right", fontsize=8.5)
 
-    # Panel 2: Error vs h (relative to Richardson limit or finest mesh)
+    # Panel 2: Log-log convergence error vs. grid spacing h = a / N
     if rich.get("available") and np.isfinite(rich["k_rich"]):
         k_ref = rich["k_rich"]
         h_plot = hs
@@ -267,6 +332,7 @@ def plot_k_convergence(
         ref_label = r"$|k(h) - k_{\mathrm{Rich}}|$"
         p_fit = rich["p_obs"]
     else:
+        # Use finest mesh solution as reference when re-rasterization is non-monotonic
         k_ref = ks[-1]
         h_plot = hs[:-1]
         err_plot = np.abs(ks[:-1] - k_ref)
@@ -293,6 +359,7 @@ def plot_k_convergence(
         label=lbl,
     )
     if np.any(valid):
+        # Overlay O(h^2) and O(h^1) guide slopes anchored at the finest plotted error
         h_v = h_plot[valid]
         e_v = err_plot[valid]
         ax2.loglog(
@@ -324,6 +391,7 @@ def save_csv(
     bc: str,
     csv_path: Path,
 ) -> None:
+    """Export mesh refinement metrics (h, fuel fraction, k_eff, iterations, rho, runtime) to CSV."""
     csv_path.parent.mkdir(parents=True, exist_ok=True)
     with csv_path.open("w", newline="", encoding="utf-8") as f:
         writer = csv.writer(f)
@@ -356,6 +424,7 @@ def save_csv(
 
 
 def main() -> None:
+    """CLI entry point for the multi-resolution TAMU logo mesh refinement study."""
     parser = argparse.ArgumentParser(
         description="Run mesh refinement study on the TAMU logo reactor."
     )
@@ -429,6 +498,7 @@ def main() -> None:
     )
     print("-" * 95)
 
+    # Sweep each resolution independently: rasterize from image, solve eigenvalue problem, and time
     for N in resolutions:
         mat_map, meta = generate_logo_material_map(
             resolution=N,

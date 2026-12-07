@@ -1,7 +1,31 @@
-"""
+r"""
 solver.py
+=========
 2D cell-centered finite-volume discretization and instrumented power iteration
-for the steady-state one-group neutron diffusion k-eigenvalue problem.
+solver for the steady-state one-group neutron diffusion $k$-eigenvalue problem:
+
+    $$-\nabla \cdot \big(D(x, y)\nabla\varphi(x, y)\big) + \Sigma_a(x, y)\varphi(x, y)
+      = \frac{1}{k}\,\nu\Sigma_f(x, y)\varphi(x, y)$$
+
+Numerical Architecture
+----------------------
+1. **Cell-Centered Finite Volume (FV) Discretization:**
+   Integrates the neutron balance over each square cell $(i, j)$ of width
+   $\Delta = a / N$, yielding a symmetric positive-definite 5-point sparse
+   diffusion-absorption operator $A \in \mathbb{R}^{N^2 \times N^2}$.
+2. **Heterogeneous Interface Continuity:**
+   Evaluates face diffusion coefficients via the harmonic mean
+   $D_{P,Q} = \frac{2 D_P D_Q}{D_P + D_Q}$, enforcing exact continuity of
+   normal neutron current $J = -D\nabla\varphi$ across step jumps between
+   fuel and reflector cells.
+3. **Pre-Factorized Sparse-LU Power Iteration:**
+   Because the material cross-sections and grid geometry remain fixed during
+   an eigenvalue solve, $A$ is factored *once* via SuperLU (`scipy.sparse.linalg.splu`).
+   Each fission generation then executes a fast sparse triangular solve
+   $\boldsymbol{\phi}^{(m+1)} = A^{-1}\!\left(\frac{1}{k^{(m)}} F \boldsymbol{\phi}^{(m)}\right)$,
+   updates $k_{\text{eff}}$ from total fission neutron production, tracks the
+   dominance ratio $\rho^{(m)} = \|\Delta\boldsymbol{\phi}^{(m)}\|_2 / \|\Delta\boldsymbol{\phi}^{(m-1)}\|_2$,
+   and terminates when both $|\Delta k| < \text{tol}_k$ and $\|\Delta\boldsymbol{\phi}\|_\infty < \text{tol}_\phi$.
 """
 
 import numpy as np
@@ -24,8 +48,22 @@ def build_material_arrays(
     reflector_type: str = "water",
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """
-    Convert a 2D binary material ID grid (0 = reflector, 1 = fuel)
-    into 2D spatial arrays (D_map, Ea_map, Ef_map).
+    Map a 2D integer material ID grid (0 = reflector, 1 = fuel) to macroscopic
+    one-group cross-section arrays $(D, \Sigma_a, \nu\Sigma_f)$.
+
+    Args:
+        material_id_map: 2D array of shape (N, N) containing only `REFLECTOR_ID` (0)
+            and `FUEL_ID` (1).
+        reflector_type: Reflector material key (`"water"` or `"graphite"`).
+
+    Returns:
+        tuple[np.ndarray, np.ndarray, np.ndarray]:
+            - `D_map`: Diffusion coefficient $D(x, y)$ [cm], shape (N, N).
+            - `Ea_map`: Macroscopic absorption cross-section $\Sigma_a(x, y)$ [$\text{cm}^{-1}$], shape (N, N).
+            - `Ef_map`: Neutron production cross-section $\nu\Sigma_f(x, y)$ [$\text{cm}^{-1}$], shape (N, N).
+
+    Raises:
+        ValueError: If `material_id_map` is not 2D or contains unrecognized IDs.
     """
     mat_ids = np.asarray(material_id_map, dtype=int)
     if mat_ids.ndim != 2:
@@ -40,6 +78,7 @@ def build_material_arrays(
     refl = mats[REFLECTOR_ID]
     fuel = mats[FUEL_ID]
 
+    # Broadcast scalar material constants onto the 2D finite-volume grid
     D_map = np.where(mat_ids == FUEL_ID, fuel["D"], refl["D"]).astype(float)
     Ea_map = np.where(mat_ids == FUEL_ID, fuel["Sigma_a"], refl["Sigma_a"]).astype(float)
     Ef_map = np.where(mat_ids == FUEL_ID, fuel["nu_Sigma_f"], refl["nu_Sigma_f"]).astype(float)
@@ -47,11 +86,22 @@ def build_material_arrays(
 
 
 def harmonic_mean(d1: np.ndarray, d2: np.ndarray) -> np.ndarray:
-    """
-    Harmonic-mean diffusion coefficient at an interior cell face:
-        D_{P,Q} = 2 * D_P * D_Q / (D_P + D_Q)
-    Preserves continuity of neutron current J = -D * grad(phi) across
-    heterogeneous material interfaces.
+    r"""
+    Compute the harmonic-mean diffusion coefficient across an interior cell face:
+
+        $$D_{P,Q} = \frac{2 D_P D_Q}{D_P + D_Q}$$
+
+    Derived by equating one-sided diffusive currents $-D_P \frac{\varphi_f - \varphi_P}{\Delta/2}$
+    and $-D_Q \frac{\varphi_Q - \varphi_f}{\Delta/2}$ at the shared face $f$ and
+    eliminating the unknown face flux $\varphi_f$, this weighting preserves exact
+    normal current continuity across abrupt fuel–reflector material interfaces.
+
+    Args:
+        d1: Diffusion coefficients [cm] on one side of each interior face.
+        d2: Diffusion coefficients [cm] on the opposite side of each interior face.
+
+    Returns:
+        np.ndarray: Effective face diffusion coefficients [cm].
     """
     return 2.0 * d1 * d2 / (d1 + d2)
 
@@ -62,13 +112,36 @@ def assemble_diffusion_matrix(
     side_length: float,
     bc: str = DEFAULT_BC,
 ) -> csc_matrix:
-    """
-    Assemble the sparse 2D cell-centered FV diffusion-absorption operator A
-    on an N x N square domain of physical side length `side_length` [cm].
+    r"""
+    Assemble the sparse 2D cell-centered finite-volume diffusion-absorption matrix $A$.
 
-    Boundary conditions:
-        - 'dirichlet': zero-flux (phi = 0 on outer boundary -> +2*D/Delta^2)
-        - 'neumann'  : reflective / zero-current (dphi/dn = 0 -> +0)
+    Dividing the integrated cell balance by cell area $\Delta^2$ gives, for each
+    cell $P = (i, j)$ with row-major linear index $p = i N + j$:
+
+        $$\sum_{Q \in \mathcal{N}(P)} \frac{D_{P,Q}}{\Delta^2}(\varphi_P - \varphi_Q)
+          + L_{\text{bc}, P}\,\varphi_P + \Sigma_{a, P}\varphi_P
+          = \frac{1}{k}\nu\Sigma_{f, P}\varphi_P$$
+
+    Boundary Conditions:
+        - `'dirichlet'` ($\varphi = 0$ on $\partial\Omega$): The distance from a
+          boundary cell center to the domain edge is $\Delta / 2$, so zero-flux
+          extrapolation contributes $L_{\text{bc}} = +\frac{2 D_P}{\Delta^2}$ per
+          outer boundary face.
+        - `'neumann'` ($\nabla\varphi \cdot \mathbf{n} = 0$): Zero net leakage
+          across reflective boundaries ($L_{\text{bc}} = 0$).
+
+    Args:
+        D_map: 2D array of cell diffusion coefficients $D$ [cm], shape (N, N).
+        Ea_map: 2D array of cell absorption cross-sections $\Sigma_a$ [$\text{cm}^{-1}$], shape (N, N).
+        side_length: Physical side length $a$ [cm] of the square domain.
+        bc: Outer boundary condition (`"dirichlet"` or `"neumann"`).
+
+    Returns:
+        csc_matrix: Sparse $(N^2 \times N^2)$ symmetric positive-definite matrix $A$
+            in Compressed Sparse Column format ready for `scipy.sparse.linalg.splu`.
+
+    Raises:
+        ValueError: If grids are non-square/mismatched, `side_length <= 0`, or `bc` is invalid.
     """
     Ny, Nx = D_map.shape
     if Ny != Nx:
@@ -83,55 +156,61 @@ def assemble_diffusion_matrix(
     inv_d2 = 1.0 / (Delta ** 2)
     num_cells = N * N
 
+    # COO triplet buffers (row index, col index, entry value)
     rows = []
     cols = []
     vals = []
 
-    # Diagonal starts with local macroscopic absorption
+    # Diagonal starts with local macroscopic removal/absorption Sigma_a
     diag = Ea_map.astype(float).copy()
 
     if N > 1:
-        # 1. Interior horizontal faces: between (i, j) and (i, j+1)
+        # 1. Interior horizontal (east-west) faces between (i, j) and (i, j + 1)
         D_horiz = harmonic_mean(D_map[:, :-1], D_map[:, 1:]) * inv_d2
         idx_left = (np.arange(N)[:, None] * N + np.arange(N - 1)[None, :]).ravel()
         idx_right = idx_left + 1
         d_h = D_horiz.ravel()
 
+        # Symmetric off-diagonal couplings (-D_{P,Q} / Delta^2)
         rows.extend([idx_left, idx_right])
         cols.extend([idx_right, idx_left])
         vals.extend([-d_h, -d_h])
 
+        # Outward leakage contributions to both adjacent cell diagonals
         diag[:, :-1] += D_horiz
         diag[:, 1:] += D_horiz
 
-        # 2. Interior vertical faces: between (i, j) and (i+1, j)
+        # 2. Interior vertical (north-south) faces between (i, j) and (i + 1, j)
         D_vert = harmonic_mean(D_map[:-1, :], D_map[1:, :]) * inv_d2
         idx_top = (np.arange(N - 1)[:, None] * N + np.arange(N)[None, :]).ravel()
         idx_bot = idx_top + N
         d_v = D_vert.ravel()
 
+        # Symmetric off-diagonal couplings (-D_{P,Q} / Delta^2)
         rows.extend([idx_top, idx_bot])
         cols.extend([idx_bot, idx_top])
         vals.extend([-d_v, -d_v])
 
+        # Outward leakage contributions to both adjacent cell diagonals
         diag[:-1, :] += D_vert
         diag[1:, :] += D_vert
 
-    # 3. Outer boundary faces
+    # 3. Outer domain boundary faces
     bc_key = bc.strip().lower()
     if bc_key == "dirichlet":
-        # Ghost-cell zero-flux extrapolation adds 2 * D_cell / Delta^2 per boundary face
-        diag[:, 0] += 2.0 * D_map[:, 0] * inv_d2    # Left boundary
-        diag[:, -1] += 2.0 * D_map[:, -1] * inv_d2  # Right boundary
-        diag[0, :] += 2.0 * D_map[0, :] * inv_d2    # Top boundary
-        diag[-1, :] += 2.0 * D_map[-1, :] * inv_d2  # Bottom boundary
+        # Half-cell distance (Delta / 2) to zero-flux boundary adds +2 * D / Delta^2
+        # Corner cells naturally receive contributions from two outer edges
+        diag[:, 0] += 2.0 * D_map[:, 0] * inv_d2    # Left boundary (x = 0)
+        diag[:, -1] += 2.0 * D_map[:, -1] * inv_d2  # Right boundary (x = a)
+        diag[0, :] += 2.0 * D_map[0, :] * inv_d2    # Top boundary (y = a)
+        diag[-1, :] += 2.0 * D_map[-1, :] * inv_d2  # Bottom boundary (y = 0)
     elif bc_key == "neumann":
-        # Zero-current reflective faces contribute 0 to leakage
+        # Zero-current reflective faces have zero net diffusive leakage
         pass
     else:
         raise ValueError(f"Unsupported bc '{bc}'. Choose 'dirichlet' or 'neumann'.")
 
-    # 4. Append cell diagonals and convert to CSC for sparse LU factorization
+    # 4. Append main diagonal entries and convert COO triplets to CSC format
     idx_diag = np.arange(num_cells)
     rows.append(idx_diag)
     cols.append(idx_diag)
@@ -155,17 +234,40 @@ def solve_eigenvalue(
     max_iter: int = DEFAULT_MAX_ITER,
     initial_phi: np.ndarray | None = None,
 ) -> dict:
-    """
-    Solve A * phi = (1 / k) * F * phi via power iteration with a pre-factorized
-    sparse LU decomposition of A.
+    r"""
+    Solve the generalized matrix eigenvalue problem $A\boldsymbol{\phi} = \frac{1}{k} F\boldsymbol{\phi}$
+    via fission-source power iteration with a pre-factorized sparse LU solver.
 
-    Returns a dictionary containing:
-        - k_eff           : converged effective multiplication factor
-        - phi             : 2D normalized scalar flux (max(phi) == 1.0)
-        - converged       : bool indicating whether both stopping criteria were met
-        - iterations      : total number of power iterations executed
-        - dominance_ratio : final estimate of k_2 / k_1 from consecutive flux norms
-        - history         : dict of NumPy arrays logging per-iteration diagnostics
+    At generation $m$:
+        1. Compute fission source $\mathbf{b}^{(m)} = \frac{1}{k^{(m)}} F \boldsymbol{\phi}^{(m)}$.
+        2. Solve $A\tilde{\boldsymbol{\phi}}^{(m+1)} = \mathbf{b}^{(m)}$ via sparse LU back-substitution.
+        3. Update $k^{(m+1)} = k^{(m)} \frac{\sum_p \nu\Sigma_{f,p}\tilde{\phi}_p^{(m+1)}}{\sum_p \nu\Sigma_{f,p}\phi_p^{(m)}}$.
+        4. Normalize $\boldsymbol{\phi}^{(m+1)} = \tilde{\boldsymbol{\phi}}^{(m+1)} / \max_p \tilde{\phi}_p^{(m+1)}$.
+        5. Estimate dominance ratio $\rho^{(m+1)} = \|\boldsymbol{\phi}^{(m+1)} - \boldsymbol{\phi}^{(m)}\|_2 / \|\boldsymbol{\phi}^{(m)} - \boldsymbol{\phi}^{(m-1)}\|_2$.
+
+    Args:
+        D_map: 2D cell diffusion coefficient array [cm], shape (N, N).
+        Ea_map: 2D cell absorption cross-section array [$\text{cm}^{-1}$], shape (N, N).
+        Ef_map: 2D cell neutron production cross-section array [$\text{cm}^{-1}$], shape (N, N).
+        side_length: Physical side length $a$ [cm] of the square domain.
+        bc: Outer boundary condition (`"dirichlet"` or `"neumann"`).
+        tol_k: Absolute eigenvalue convergence tolerance $|\Delta k| < \text{tol}_k$.
+        tol_phi: Infinity-norm flux convergence tolerance $\|\Delta\boldsymbol{\phi}\|_\infty < \text{tol}_\phi$.
+        max_iter: Maximum allowed power iterations before terminating.
+        initial_phi: Optional initial flux guess (N, N) or flattened $(N^2,)$; defaults to uniform 1.0.
+
+    Returns:
+        dict: Dictionary containing:
+            - `k_eff` (float): Converged effective multiplication factor $k_{\text{eff}}$.
+            - `phi` (np.ndarray): 2D peak-normalized fundamental scalar flux ($\max\phi = 1.0$), shape (N, N).
+            - `converged` (bool): True if both `tol_k` and `tol_phi` were satisfied within `max_iter`.
+            - `iterations` (int): Total power iterations executed.
+            - `dominance_ratio` (float): Final estimate of $\rho = k_2 / k_1$.
+            - `history` (dict): Per-iteration NumPy arrays (`k`, `diff_k`, `rel_diff_k`,
+              `diff_phi_inf`, `diff_phi_l2`, `rho`).
+
+    Raises:
+        ValueError: If `Ef_map` has no fissionable cells or `initial_phi` size mismatches $N^2$.
     """
     N = D_map.shape[0]
     num_cells = N * N
@@ -174,11 +276,11 @@ def solve_eigenvalue(
     if np.all(Ef_flat <= 0.0):
         raise ValueError("Grid contains no fissionable material (nu_Sigma_f == 0 everywhere).")
 
-    # Assemble operator A once and pre-factorize with sparse LU
+    # Assemble operator A once and pre-factorize via SuperLU (amortized over all iterations)
     A = assemble_diffusion_matrix(D_map, Ea_map, side_length, bc=bc)
     lu = splu(A)
 
-    # Initialize flux and eigenvalue
+    # Initialize positive fundamental-mode guess and starting eigenvalue k^(0) = 1.0
     if initial_phi is None:
         phi = np.ones(num_cells, dtype=float)
     else:
@@ -189,6 +291,7 @@ def solve_eigenvalue(
 
     k_old = 1.0
 
+    # Diagnostic history buffers for iterative convergence and dominance ratio analysis
     k_hist = []
     diff_k_hist = []
     rel_diff_k_hist = []
@@ -200,28 +303,29 @@ def solve_eigenvalue(
     converged = False
 
     for _ in range(max_iter):
-        # Fission source vector b = (1 / k_old) * nu_Sigma_f * phi
+        # 1. Construct fission neutron source vector b = (1 / k_old) * nu_Sigma_f * phi
         b = (Ef_flat / k_old) * phi
 
-        # Fast back-substitution using pre-factorized sparse LU
+        # 2. Solve A * phi_new = b using pre-computed sparse LU factors
         phi_new = lu.solve(b)
 
-        # Update k_eff from ratio of total neutron production rates
+        # 3. Update k_eff from the ratio of total fission neutron production rates
+        #    (cell area Delta^2 cancels between numerator and denominator)
         prod_new = float(np.sum(Ef_flat * phi_new))
         prod_old = float(np.sum(Ef_flat * phi))
         k_new = k_old * (prod_new / prod_old)
 
-        # Normalize flux peak to 1.0
+        # 4. Normalize peak scalar flux to unity to prevent overflow/underflow
         phi_new = phi_new / np.max(phi_new)
 
-        # Compute iteration errors
+        # 5. Compute step residuals and asymptotic dominance ratio estimate
         diff_k = abs(k_new - k_old)
         rel_diff_k = diff_k / abs(k_new)
         phi_delta = phi_new - phi
         diff_phi_inf = float(np.max(np.abs(phi_delta)))
         diff_phi_l2 = float(np.linalg.norm(phi_delta))
 
-        # Estimate dominance ratio rho = ||dphi^(m)||_2 / ||dphi^(m-1)||_2
+        # Ratio of consecutive L2 flux step norms converges to dominance ratio rho = k_2 / k_1
         if prev_diff_phi_l2 is not None and prev_diff_phi_l2 > 0.0:
             rho = diff_phi_l2 / prev_diff_phi_l2
         else:
@@ -238,6 +342,7 @@ def solve_eigenvalue(
         phi = phi_new
         k_old = k_new
 
+        # Require BOTH eigenvalue and flux norms to satisfy tolerances before stopping
         if diff_k < tol_k and diff_phi_inf < tol_phi:
             converged = True
             break
@@ -266,8 +371,18 @@ def solve_from_material_ids(
     **solver_kwargs,
 ) -> dict:
     """
-    Convenience wrapper: build (D, Sigma_a, nu_Sigma_f) arrays from a binary
-    material map and reflector choice ('water' or 'graphite'), then solve.
+    Convenience wrapper to solve the 2D diffusion eigenvalue problem directly from
+    a binary material ID map and reflector selection.
+
+    Args:
+        material_id_map: 2D array of shape (N, N) with values in {0, 1}.
+        side_length: Physical side length $a$ [cm] of the square domain.
+        reflector_type: Reflector material key (`"water"` or `"graphite"`).
+        **solver_kwargs: Optional keyword arguments forwarded to `solve_eigenvalue`
+            (e.g., `bc`, `tol_k`, `tol_phi`, `max_iter`, `initial_phi`).
+
+    Returns:
+        dict: Output dictionary from `solve_eigenvalue`.
     """
     D_map, Ea_map, Ef_map = build_material_arrays(
         material_id_map, reflector_type=reflector_type
