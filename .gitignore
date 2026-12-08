@@ -18,25 +18,6 @@ ENV/
 output/
 data/
 
-# Jupyter Notebooks (if used for scratch exploration)
-.ipynb_checkpoints/
-
-# LaTeX build artifacts (keeps .tex and final .pdf files tracked)
-*.aux
-*.bbl
-*.blg
-*.fdb_latexmk
-*.fls
-*.log
-*.out
-*.synctex.gz
-*.toc
-
 # Editors & OS metadata
 .vscode/
 .idea/
-*.swp
-*.swo
-.DS_Store
-Thumbs.db
-Desktop.ini
