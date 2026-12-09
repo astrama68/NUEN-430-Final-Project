@@ -52,10 +52,10 @@ from solver import solve_from_material_ids
 RESULTS_DIR = FIGURES_DIR.parent / "results"
 
 # Default dyadic refinement sequence (powers of 2 avoid grid-phase offsets)
-DEFAULT_RESOLUTIONS = [64, 128, 256, 512]
+DEFAULT_RESOLUTIONS = [16, 64, 128, 256, 512]
 
 # Reference square domain side length [cm] yielding a supercritical core (k_eff ~ 1.31)
-DEFAULT_STUDY_SIDE_LENGTH = 60.0  # [cm]
+DEFAULT_STUDY_SIDE_LENGTH = 25.0  # [cm]
 
 
 def estimate_richardson(resolutions: list[int], k_vals: list[float]) -> dict:

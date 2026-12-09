@@ -11,21 +11,23 @@ bracketing and Brent root-finding loop (`scipy.optimize.brentq`) to determine
 the exact square domain side length $a_c$ [cm]—and corresponding physical logo
 dimensions—required to achieve exact criticality ($k_{\text{eff}}(a_c) = 1.0$).
 
-It also sweeps $k_{\text{eff}}(a)$ across core sizes and compares critical
-2D flux distributions and 1D centerline profiles between light water
-($L = 2.85\text{ cm}$) and graphite ($L = 59.16\text{ cm}$) reflectors.
+When a configuration has no critical root (for example, a low-absorption graphite
+reflector with zero-current reflective Neumann outer boundaries where $k_{\text{eff}} > 1$
+for all $a > 0$), the script gracefully falls back to evaluating the core at a
+fixed reference side length so $k_{\text{eff}}(a)$ sweeps and flux comparison
+plots still render without error.
 
 Deliverables Generated
 ----------------------
 - `output/figures/fig5_criticality_search.png`       : $k_{\text{eff}}$ vs. domain size $a$ and logo width
-- `output/figures/fig6_critical_flux_comparison.png` : Critical 2D flux maps & 1D centerline slices
+- `output/figures/fig6_critical_flux_comparison.png` : Critical / reference 2D flux maps & 1D slices
 - `output/results/criticality_summary.json`          : Tabulated critical dimensions, $k_{\text{eff}}$, and $\rho$
 
 Usage
 -----
     python run_criticality_search.py
     python run_criticality_search.py --resolution 128 --reflectors water graphite
-    python run_criticality_search.py --resolution 256 --reflectors water --show
+    python run_criticality_search.py --bc neumann --show
 """
 
 from __future__ import annotations
@@ -47,6 +49,7 @@ from geometry import (
 from solver import solve_from_material_ids
 
 RESULTS_DIR = FIGURES_DIR.parent / "results"
+DEFAULT_FALLBACK_SIDE_LENGTH = 26.19  # [cm] reference size when no k_eff = 1.0 root exists
 
 
 def find_critical_side_length(
@@ -65,30 +68,6 @@ def find_critical_side_length(
     straddling $k_{\text{eff}} = \text{target\_k}$, followed by Brent's safeguarded
     root-finding algorithm (`scipy.optimize.brentq`) and a final tight-tolerance
     eigenvalue solve at $a_c$.
-
-    Args:
-        mat_map: 2D integer material ID grid of shape (N, N) (0 = reflector, 1 = fuel).
-        reflector_type: Reflector material key (`"water"` or `"graphite"`).
-        bc: Outer domain boundary condition (`"dirichlet"` or `"neumann"`).
-        target_k: Target effective multiplication factor (default: 1.0 for criticality).
-        tol_a: Absolute convergence tolerance on critical side length $a_c$ [cm].
-        tol_k: Eigenvalue stopping tolerance used during root-finding evaluations.
-        tol_phi: Flux infinity-norm stopping tolerance used during root-finding.
-
-    Returns:
-        dict: Summary dictionary containing:
-            - `reflector` (str): Reflector material name.
-            - `bc` (str): Outer boundary condition name.
-            - `a_crit_cm` (float): Critical square domain side length [cm].
-            - `k_eff` (float): Converged eigenvalue at $a_c$.
-            - `iterations` (int): Power iterations required for the final solve.
-            - `dominance_ratio` (float): Converged dominance ratio $\rho = k_2/k_1$ at $a_c$.
-            - `phi` (np.ndarray): Peak-normalized 2D critical scalar flux array (N, N).
-
-    Raises:
-        RuntimeError: If the reactor remains supercritical down to $a = 10^{-3}\text{ cm}$
-            (e.g., reflective Neumann BCs with low reflector absorption) or remains
-            subcritical up to $a = 5000\text{ cm}$ (e.g., $k_\infty \le 1$).
     """
     cache: dict[float, dict] = {}
 
@@ -105,7 +84,7 @@ def find_critical_side_length(
         cache[a] = res
         return res["k_eff"] - target_k
 
-    # Step 1: Shrink `a_low` until leakage dominates and the core is subcritical (f_low < 0)
+    # Step 1: Shrink `a_low` until leakage/capture dominates and the core is subcritical (f_low < 0)
     a_low = 5.0
     f_low = eval_k(a_low)
     while f_low >= 0.0 and a_low > 1e-3:
@@ -147,6 +126,7 @@ def find_critical_side_length(
     return {
         "reflector": reflector_type,
         "bc": bc,
+        "has_critical_root": True,
         "a_crit_cm": float(a_crit),
         "k_eff": float(crit_res["k_eff"]),
         "iterations": int(crit_res["iterations"]),
@@ -161,22 +141,7 @@ def sweep_k_vs_size(
     side_lengths: np.ndarray,
     bc: str = DEFAULT_BC,
 ) -> np.ndarray:
-    """
-    Evaluate $k_{\text{eff}}(a)$ across an array of physical domain side lengths.
-
-    Used to trace the reactivity growth curve from small leakage-dominated cores
-    toward the infinite-medium asymptotic limit, highlighting the crossover
-    between water and graphite reflectors.
-
-    Args:
-        mat_map: 2D integer material ID grid of shape (N, N).
-        reflector_type: Reflector material key (`"water"` or `"graphite"`).
-        side_lengths: 1D array of square domain side lengths $a$ [cm].
-        bc: Outer domain boundary condition (`"dirichlet"` or `"neumann"`).
-
-    Returns:
-        np.ndarray: 1D array of computed $k_{\text{eff}}$ values matching `side_lengths`.
-    """
+    """Evaluate $k_{\text{eff}}(a)$ across an array of physical domain side lengths."""
     k_vals = []
     for a in side_lengths:
         res = solve_from_material_ids(
@@ -201,23 +166,7 @@ def plot_criticality_curves(
     save_path: Path,
     show: bool = False,
 ) -> None:
-    """
-    Plot $k_{\text{eff}}$ versus square domain side length $a$ and physical logo width.
-
-    Marks the exact critical points ($k_{\text{eff}} = 1.0$) found by Brent's
-    method for each reflector and adds a synchronized top axis converting
-    domain side length $a$ into physical logo width $W = a \cdot f_W$.
-
-    Args:
-        sweep_a: 1D array of domain side lengths [cm] evaluated in the sweep.
-        sweep_results: Mapping from reflector name to 1D $k_{\text{eff}}$ array.
-        crit_results: Mapping from reflector name to output dict of `find_critical_side_length`.
-        meta: Geometry metadata dictionary containing `logo_width_fraction`.
-        resolution: Grid dimension N used for the study.
-        bc: Outer boundary condition name.
-        save_path: Destination path for the output PNG figure.
-        show: If True, display the figure interactively.
-    """
+    """Plot $k_{\text{eff}}$ versus square domain side length $a$ and physical logo width."""
     logo_w_frac = meta.get("logo_width_fraction", 0.75)
     palette = {"water": "#1f77b4", "graphite": "#500000"}
 
@@ -229,7 +178,11 @@ def plot_criticality_curves(
         a_c = crit["a_crit_cm"]
         w_c = a_c * logo_w_frac
 
-        # Plot k_eff(a) curve and highlight the exact critical root (a_c, 1.0)
+        if crit.get("has_critical_root", True):
+            label = f"{refl.title()} Reflector ($a_c$ = {a_c:.2f} cm, Logo W = {w_c:.2f} cm)"
+        else:
+            label = f"{refl.title()} Reflector (always supercritical, $k > 1$)"
+
         ax.plot(
             sweep_a,
             k_vals,
@@ -237,14 +190,14 @@ def plot_criticality_curves(
             markersize=4.5,
             lw=2.0,
             color=color,
-            label=f"{refl.title()} Reflector ($a_c$ = {a_c:.2f} cm, Logo W = {w_c:.2f} cm)",
+            label=label,
         )
-        ax.scatter([a_c], [1.0], color=color, edgecolor="black", s=70, zorder=5)
-        ax.vlines(
-            a_c, ymin=0.0, ymax=1.0, colors=color, linestyles=":", lw=1.3, alpha=0.8
-        )
+        if crit.get("has_critical_root", True):
+            ax.scatter([a_c], [1.0], color=color, edgecolor="black", s=70, zorder=5)
+            ax.vlines(
+                a_c, ymin=0.0, ymax=1.0, colors=color, linestyles=":", lw=1.3, alpha=0.8
+            )
 
-    # Horizontal reference line marking criticality (k_eff = 1.0)
     ax.axhline(
         1.0,
         color="black",
@@ -262,7 +215,6 @@ def plot_criticality_curves(
     ax.grid(True, linestyle="--", alpha=0.5)
     ax.legend(loc="lower right", fontsize=9)
 
-    # Secondary top axis converting total domain width `a` to physical logo width `W`
     secax = ax.secondary_xaxis(
         "top", functions=(lambda x: x * logo_w_frac, lambda x: x / logo_w_frac)
     )
@@ -281,26 +233,11 @@ def plot_critical_flux_comparison(
     mat_map: np.ndarray,
     crit_results: dict[str, dict],
     resolution: int,
+    bc: str,
     save_path: Path,
     show: bool = False,
 ) -> None:
-    """
-    Compare critical ($k_{\text{eff}} = 1$) 2D flux maps and 1D centerline profiles across reflectors.
-
-    Top row displays the peak-normalized 2D scalar flux $\phi/\phi_{\max}$ at each
-    reflector's critical scale $a_c$, overlaid with the white fuel contour and
-    centerline slice guides. Bottom row compares 1D horizontal ($y/a = 0.5$) and
-    vertical ($x/a = 0.5$) flux slices on normalized coordinates, illustrating
-    current continuity ($-D_{\text{fuel}}\nabla\phi_{\text{fuel}} = -D_{\text{refl}}\nabla\phi_{\text{refl}}$)
-    and radial flux flattening.
-
-    Args:
-        mat_map: 2D integer material ID grid of shape (N, N).
-        crit_results: Mapping from reflector name to output dict of `find_critical_side_length`.
-        resolution: Grid dimension N used for the study.
-        save_path: Destination path for the output PNG figure.
-        show: If True, display the figure interactively.
-    """
+    """Compare critical / reference 2D flux maps and 1D centerline profiles across reflectors."""
     reflectors = list(crit_results.keys())
     n_refl = len(reflectors)
     N = mat_map.shape[0]
@@ -311,13 +248,12 @@ def plot_critical_flux_comparison(
         2, max(2, n_refl), figsize=(11.2, 8.6), constrained_layout=True
     )
 
-    # Top row: 2D critical scalar flux distributions at each reflector's critical dimension a_c
     for idx, refl in enumerate(reflectors):
         ax = axes[0, idx]
         crit = crit_results[refl]
         a_c = crit["a_crit_cm"]
+        is_crit = crit.get("has_critical_root", True)
         h = a_c / N
-        # Cell-center coordinates aligned with origin="upper" (row 0 at y = a_c)
         x_c = (np.arange(N) + 0.5) * h
         y_c = a_c - (np.arange(N) + 0.5) * h
 
@@ -330,15 +266,17 @@ def plot_critical_flux_comparison(
             extent=[0.0, a_c, 0.0, a_c],
             origin="upper",
         )
-        # Overlay fuel-reflector boundary and horizontal/vertical slice crosshairs
         ax.contour(
             x_c, y_c, mat_map, levels=[0.5], colors="white", linewidths=0.8, alpha=0.9
         )
         ax.axhline(a_c * 0.5, color="cyan", linestyle="--", lw=0.8, alpha=0.75)
         ax.axvline(a_c * 0.5, color="lime", linestyle="--", lw=0.8, alpha=0.75)
+
+        header = "Critical Core" if is_crit else "Supercritical Ref."
+        size_sym = "a_c" if is_crit else "a"
         ax.set_title(
-            f"Critical Core: {refl.title()} Reflector\n"
-            f"$a_c$ = {a_c:.2f} cm, $k_{{\\mathrm{{eff}}}}$ = {crit['k_eff']:.6f}, "
+            f"{header}: {refl.title()} Reflector\n"
+            f"${size_sym}$ = {a_c:.2f} cm, $k_{{\\mathrm{{eff}}}}$ = {crit['k_eff']:.6f}, "
             f"$\\rho$ = {crit['dominance_ratio']:.4f}"
         )
         ax.set_xlabel("x [cm]")
@@ -350,7 +288,7 @@ def plot_critical_flux_comparison(
 
     palette = {"water": "#1f77b4", "graphite": "#500000"}
 
-    # Bottom-left: Horizontal centerline slice (y / a = 0.5) cutting across "A", "T", and "M"
+    # Bottom-left: Horizontal centerline slice (y / a = 0.5)
     ax_h = axes[1, 0]
     fuel_h = mat_map[mid, :] == FUEL_ID
     ax_h.fill_between(
@@ -363,12 +301,14 @@ def plot_critical_flux_comparison(
         label="Fuel Region",
     )
     for refl in reflectors:
+        crit = crit_results[refl]
+        sym = "a_c" if crit.get("has_critical_root", True) else "a"
         ax_h.plot(
             norm_coord,
-            crit_results[refl]["phi"][mid, :],
+            crit["phi"][mid, :],
             lw=2.0,
             color=palette.get(refl, "black"),
-            label=f"{refl.title()} ($a_c$ = {crit_results[refl]['a_crit_cm']:.1f} cm)",
+            label=f"{refl.title()} (${sym}$ = {crit['a_crit_cm']:.1f} cm)",
         )
     ax_h.set_title("Horizontal Centerline Flux Slice (y / a = 0.5)")
     ax_h.set_xlabel("Normalized Position x / a")
@@ -377,7 +317,7 @@ def plot_critical_flux_comparison(
     ax_h.grid(True, linestyle="--", alpha=0.45)
     ax_h.legend(fontsize=8.5)
 
-    # Bottom-right: Vertical centerline slice (x / a = 0.5), reversed so index 0 is bottom (y = 0)
+    # Bottom-right: Vertical centerline slice (x / a = 0.5)
     ax_v = axes[1, 1]
     fuel_v = mat_map[::-1, mid] == FUEL_ID
     ax_v.fill_between(
@@ -390,12 +330,14 @@ def plot_critical_flux_comparison(
         label="Fuel Region",
     )
     for refl in reflectors:
+        crit = crit_results[refl]
+        sym = "a_c" if crit.get("has_critical_root", True) else "a"
         ax_v.plot(
             norm_coord,
-            crit_results[refl]["phi"][::-1, mid],
+            crit["phi"][::-1, mid],
             lw=2.0,
             color=palette.get(refl, "black"),
-            label=f"{refl.title()} ($a_c$ = {crit_results[refl]['a_crit_cm']:.1f} cm)",
+            label=f"{refl.title()} (${sym}$ = {crit['a_crit_cm']:.1f} cm)",
         )
     ax_v.set_title("Vertical Centerline Flux Slice (x / a = 0.5)")
     ax_v.set_xlabel("Normalized Position y / a (Bottom to Top)")
@@ -405,7 +347,7 @@ def plot_critical_flux_comparison(
     ax_v.legend(fontsize=8.5)
 
     fig.suptitle(
-        f"Critical (k = 1) Flux Distribution & Reflector Comparison ({resolution}x{resolution} Mesh)",
+        f"Flux Distribution & Reflector Comparison ({resolution}x{resolution} Mesh, {bc.title()} BC)",
         fontsize=12.5,
         fontweight="bold",
     )
@@ -462,11 +404,16 @@ def main() -> None:
         help=f"Outer boundary condition (default: {DEFAULT_BC}).",
     )
     parser.add_argument(
+        "--fallback-size",
+        type=float,
+        default=DEFAULT_FALLBACK_SIDE_LENGTH,
+        help=f"Reference side length a [cm] used if no k_eff = 1 root exists (default: {DEFAULT_FALLBACK_SIDE_LENGTH}).",
+    )
+    parser.add_argument(
         "--show", action="store_true", help="Display figures interactively."
     )
     args = parser.parse_args()
 
-    # Build fresh N x N material map directly from source image
     mat_map, meta = generate_logo_material_map(
         resolution=args.resolution,
         image_path=args.image,
@@ -479,6 +426,7 @@ def main() -> None:
 
     crit_results: dict[str, dict] = {}
     summary_export: dict[str, dict] = {}
+    notes: list[str] = []
 
     print(
         f"Criticality Search (k_eff = 1.0, {args.resolution}x{args.resolution} mesh, "
@@ -491,39 +439,65 @@ def main() -> None:
     )
     print("-" * 92)
 
-    # Solve for critical domain side length a_c for each requested reflector
     for refl in args.reflectors:
-        res = find_critical_side_length(mat_map, reflector_type=refl, bc=args.bc)
+        try:
+            res = find_critical_side_length(mat_map, reflector_type=refl, bc=args.bc)
+        except RuntimeError as exc:
+            notes.append(f"[{refl}] {exc} Evaluated at reference a = {args.fallback_size:.2f} cm.")
+            fallback = solve_from_material_ids(
+                mat_map,
+                side_length=args.fallback_size,
+                reflector_type=refl,
+                bc=args.bc,
+                tol_k=1e-10,
+                tol_phi=1e-9,
+            )
+            res = {
+                "reflector": refl,
+                "bc": args.bc,
+                "has_critical_root": False,
+                "a_crit_cm": float(args.fallback_size),
+                "k_eff": float(fallback["k_eff"]),
+                "iterations": int(fallback["iterations"]),
+                "dominance_ratio": float(fallback["dominance_ratio"]),
+                "phi": fallback["phi"],
+            }
+
         crit_results[refl] = res
         a_c = res["a_crit_cm"]
         w_c = a_c * logo_w_frac
         h_c = a_c * logo_h_frac
+        is_crit = res.get("has_critical_root", True)
 
         summary_export[refl] = {
             "resolution": args.resolution,
             "bc": args.bc,
+            "has_critical_root": is_crit,
             "fuel_area_fraction": float(meta["fuel_area_fraction"]),
-            "a_crit_cm": a_c,
+            "a_crit_cm": a_c if is_crit else None,
+            "reference_a_cm": a_c,
             "logo_width_cm": w_c,
             "logo_height_cm": h_c,
             "k_eff": res["k_eff"],
             "dominance_ratio": res["dominance_ratio"],
             "iterations": res["iterations"],
         }
+        size_str = f"{a_c:11.4f}" if is_crit else f"{a_c:9.2f} *"
         print(
-            f"{refl:<10} | {a_c:11.4f} | {w_c:11.4f} | {h_c:11.4f} | "
+            f"{refl:<10} | {size_str} | {w_c:11.4f} | {h_c:11.4f} | "
             f"{res['k_eff']:10.7f} | {res['dominance_ratio']:7.4f} | {res['iterations']:5d}"
         )
 
-    print("-" * 92 + "\n")
+    print("-" * 92)
+    for note in notes:
+        print("* Note:", note)
+    print()
 
-    # Save machine-readable JSON table for report drafting
     RESULTS_DIR.mkdir(parents=True, exist_ok=True)
     json_path = RESULTS_DIR / "criticality_summary.json"
     json_path.write_text(json.dumps(summary_export, indent=2), encoding="utf-8")
     print(f"Saved criticality summary to: {json_path}")
 
-    # Sweep k_eff across domain sizes [10 cm .. max(120, 1.6 * a_c)] to show crossover
     max_a_crit = max(r["a_crit_cm"] for r in crit_results.values())
     sweep_a = np.linspace(10.0, max(120.0, round(max_a_crit * 1.6, -1)), 18)
     sweep_results = {
@@ -547,6 +521,7 @@ def main() -> None:
         mat_map=mat_map,
         crit_results=crit_results,
         resolution=args.resolution,
+        bc=args.bc,
         save_path=FIGURES_DIR / "fig6_critical_flux_comparison.png",
         show=args.show,
     )
